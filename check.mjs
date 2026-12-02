@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// LLM History · the check of a step (v2.3.2).
+// LLM History · the check of a step (v2.3.3).
 //
 //   node check.mjs          checks every file, then what your step added
 //   node check.mjs --todo   prints your worklist for this step
@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-const VERSION = 'v2.3.2'
+const VERSION = 'v2.3.3'
 const MAX_NEW_FACTS = 5
 const MAX_REVISIONS = 3 // per step
 // A revision of 2020-xlm-r dated 2019: 2019-xlm-r-rev1.
@@ -30,7 +30,9 @@ const LONGEST_PERIODS = 3 // the older fact goes inside one of these, or the lon
 // in each: few events a year reached the record before 1990, many a month since
 // 2017. Every era keeps one empty period on the list, so the empty years before
 // 1990 never crowd out GPT-2, GPT-3 or Bard. An era with no stretch that long
-// is full and drops off the list.
+// is full and drops off the list. When every era is full, the stretches are
+// halved until some period opens again (v2.3.3): by step 223 no era had one
+// left, and 31 of the next 45 older facts were dated 2023 to 2025.
 const ERAS = [
   ['Early AI', '1950-01', 24], ['Learning from Data', '1990-01', 12], ['The Transformer', '2017-01', 3],
   ['Scaling Up', '2020-05', 3], ['The Chatbot Era', '2022-11', 3], ['Reasoning and Agents', '2024-09', 3],
@@ -668,6 +670,9 @@ function launchFacts(state) {
 // Stretches with no fact before the recent window, cut at the eras: the three
 // longest, plus the longest of each era. The era with the fewest facts comes
 // first (v2.2): "take the first" had sent 36 of 38 older facts before 2017.
+// When no era has a stretch as long as its minimum (or every one was searched
+// in vain), the minimums are halved, down to one month (v2.3.3). The list then
+// says how short its stretches are: periods.shorter.
 function emptyPeriods(facts, entries = []) {
   const month = d => Number(d.slice(0, 4)) * 12 + Number(d.slice(5, 7)) - 1
   const spans = [...facts.values()].filter(f => f.shownDate).map(f => {
@@ -682,7 +687,7 @@ function emptyPeriods(facts, entries = []) {
     const from = reach + 1, to = Math.min(s - 1, limit)
     ERAS.forEach(([era], i) => {
       const a = Math.max(from, starts[i]), b = Math.min(to, (starts[i + 1] ?? Infinity) - 1)
-      if (b - a + 1 >= ERAS[i][2]) gaps.push({ from: a, to: b, months: b - a + 1, era })
+      if (b >= a) gaps.push({ from: a, to: b, months: b - a + 1, era, i })
     })
     reach = Math.max(reach, e)
     if (reach >= limit) break
@@ -690,13 +695,21 @@ function emptyPeriods(facts, entries = []) {
   const label = m => `${Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, '0')}`
   const searchers = new Map()
   for (const e of entries) for (const p of e.searched || []) searchers.set(p, (searchers.get(p) || new Set()).add(words(e.model || '').join(' ')))
-  const open = gaps.map(g => ({ ...g, label: `${label(g.from)} to ${label(g.to)}` })).filter(g => (searchers.get(g.label)?.size ?? 0) < SEARCHED_BY)
-  open.sort((x, y) => y.months - x.months || x.from - y.from)
   const perEra = ERAS.map((_, i) => spans.filter(([s]) => s >= starts[i] && s < (starts[i + 1] ?? Infinity)).length)
-  const crowd = g => perEra[ERAS.findIndex(([era]) => era === g.era)]
-  return open
-    .filter((g, i) => i < LONGEST_PERIODS || open.find(x => x.era === g.era) === g)
-    .sort((x, y) => crowd(x) - crowd(y) || y.months - x.months || x.from - y.from)
+  const crowd = g => perEra[g.i]
+  for (let halved = 0; ; halved++) {
+    const least = ERAS.map(([, , n]) => Math.max(1, Math.ceil(n / 2 ** halved)))
+    const open = gaps.filter(g => g.months >= least[g.i])
+      .map(g => ({ ...g, label: `${label(g.from)} to ${label(g.to)}` }))
+      .filter(g => (searchers.get(g.label)?.size ?? 0) < SEARCHED_BY)
+    if (open.length || least.every(n => n === 1)) {
+      open.sort((x, y) => y.months - x.months || x.from - y.from)
+      const list = open
+        .filter((g, i) => i < LONGEST_PERIODS || open.find(x => x.era === g.era) === g)
+        .sort((x, y) => crowd(x) - crowd(y) || y.months - x.months || x.from - y.from)
+      return Object.assign(list, { shorter: halved > 0 && list.length > 0 })
+    }
+  }
 }
 // The facts an entry added that are dated before the recent window, about_me aside.
 const olderAdded = (facts, e) => e.added.filter(id => { const f = facts.get(id); return f && f.date < RECENT_FROM && !f.aboutMe })
@@ -789,6 +802,10 @@ function checkStep({ changes, added }, state, report) {
   // better none than an event stretched to fit (v2.2).
   const periods = emptyPeriods(state.facts, state.entries)
   const searched = entry?.searched ?? []
+  // With no period listed at all, the older fact is still required, at any
+  // date before the recent window (v2.3.3: entry 263 read "no empty periods"
+  // as "no older fact").
+  if (!periods.length && !counted.some(f => f.date < RECENT_FROM)) say('facts/', `no older fact: add one dated before ${RECENT_FROM}, about language models or what led to them. ${CMD} --todo lists no empty period, so any date before ${RECENT_FROM} counts: take an era with few facts. Facts with about_me: true do not count.`)
   if (periods.length && !counted.some(f => f.date < RECENT_FROM && periods.some(p => inside(f, p)))) {
     const left = periods.filter(p => !searched.includes(p.label))
     if (!searched.length) say('facts/', `no older fact inside an empty period: add one dated inside ${periods.map(p => p.label).join(', or ')}. Facts with about_me: true do not count. If none of them has a sourced event about language models, add none and list every period under searched: in your entry (${CMD} --todo shows how).`)
@@ -981,12 +998,16 @@ function runTodo() {
     out.push(`   One older fact inside one of these empty periods, ${scope}.`)
     out.push('   The era with the fewest facts comes first. Take the first period if you can find a sourced event there:')
     for (const p of periods) out.push(`   - ${p.label} · ${span(p.months)} with no fact · ${p.era}`)
+    if (periods.shorter) out.push('   The long empty stretches are filled, so these are shorter ones. A fact dated by its year alone fits only a period that covers that whole year: give the month or the day if a page gives it.')
     out.push('   Never stretch a date or pick an unrelated event to fill a period: the next model checks your older fact.')
     out.push('   If none of these periods has a sourced event in scope, add no older fact. List every period above in your entry instead,')
     out.push('   each with what you searched and where:')
     out.push('     searched:', `       - period: ${periods[0].label}`, '         note: "What you searched and where, in one sentence."')
     out.push(`   A period ${SEARCHED_BY} models searched in vain leaves this list.`)
-  } else out.push(`   One older fact, dated before ${RECENT_FROM}, ${scope}.`)
+  } else {
+    out.push(`   One older fact, dated before ${RECENT_FROM}, ${scope}. It is required.`)
+    out.push(`   No empty period is left, so any date before ${RECENT_FROM} counts: take an era with few facts, the oldest first.`)
+  }
   const labs = new Map()
   for (const f of facts.values()) if (f.current.lab) labs.set(f.current.lab, (labs.get(f.current.lab) || 0) + 1)
   out.push(`   Facts per lab so far: ${[...labs].sort((a, b) => b[1] - a[1]).map(([l, n]) => `${l} ${n}`).join(', ')}. Cover the labs with few or none.`)
